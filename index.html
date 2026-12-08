@@ -408,6 +408,11 @@
     .settings-list { display: grid; gap: 6px; max-height: 210px; overflow: auto; margin: 0; padding: 0 14px 14px; list-style: none; }
     .settings-list li { padding: 8px 9px; border: 1px solid #edf0f5; border-radius: 6px; background: white; color: #536076; font-size: 10px; }
     .settings-list .empty-setting { color: var(--muted); font-style: italic; }
+    .settings-list li.setting-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .settings-actions { display: flex; flex: 0 0 auto; gap: 5px; }
+    .settings-actions .button { min-height: 27px; padding: 0 8px; font-size: 9px; }
+    .button.danger { border-color: #efcfcd; color: #a6433c; }
+    .button:disabled { cursor: not-allowed; opacity: .55; }
     .assessment-entry-list { max-height: 250px; }
     .score-entry-controls { display: grid; grid-template-columns: repeat(4, minmax(140px, 1fr)); gap: 10px; padding: 0 19px 12px; }
     .score-entry-field { display: grid; gap: 5px; color: #647087; font-size: 10px; font-weight: 650; }
@@ -810,6 +815,14 @@
               <code id="school-token-value"></code>
               <button type="button" class="button" id="copy-school-token">Copy token</button>
               <p class="panel-description" id="school-token-expiry"></p>
+            </div>
+            <h3 style="margin-top: 20px">Subscriber school access</h3>
+            <p class="panel-description">Pause a school's workspace if its agreed subscription period ends; resume access when renewed. School records are retained while access is paused.</p>
+            <div class="table-wrap admin-table-wrap">
+              <table>
+                <thead><tr><th scope="col">School</th><th scope="col">Administrator</th><th scope="col">Access</th><th scope="col">Action</th></tr></thead>
+                <tbody id="subscriber-schools-body"><tr><td class="empty-row" colspan="4">Loading subscriber schools…</td></tr></tbody>
+              </table>
             </div>
           </section>
           <div class="table-wrap admin-table-wrap">
@@ -1402,7 +1415,6 @@
       })[character]);
       const percentage = (row) => row.score / row.maxScore * 100;
       const formatMark = (mark) => Number(mark.toFixed(2)).toLocaleString("en");
-      const formatPercent = (score, maxScore) => `${Number((score / maxScore * 100).toFixed(1))}%`;
       function normalizeRubric(value) {
         if (!Array.isArray(value) || value.length !== rubricCodes.length) {
           throw new Error("The school rubric must have exactly eight performance levels.");
@@ -1583,7 +1595,7 @@
         }
         const { data: school, error: schoolError } = await supabaseClient
           .from("schools")
-          .select("id, name, postal_address, locality, ward, sub_county, county, grading_rubric")
+          .select("id, name, postal_address, locality, ward, sub_county, county, grading_rubric, access_enabled")
           .eq("id", profile.school_id)
           .maybeSingle();
         if (schoolError || !school) {
@@ -1593,6 +1605,14 @@
           const { error: signOutError } = await supabaseClient.auth.signOut();
           showSignedOutView();
           setAuthMessage(signOutError ? `${message} Sign-out also failed: ${signOutError.message}` : message, "error");
+          return;
+        }
+        if (!school.access_enabled) {
+          const { error: signOutError } = await supabaseClient.auth.signOut();
+          showSignedOutView();
+          setAuthMessage(signOutError
+            ? `This school's access is paused. Contact the platform owner. Sign-out also failed: ${signOutError.message}`
+            : "This school's access is paused. Contact the platform owner to discuss renewing access.", "error");
           return;
         }
         currentSchool = school;
@@ -1622,6 +1642,7 @@
         });
         renderRubricSettings(isSchoolAdmin);
         if (isSchoolAdmin) await loadAdminUsers();
+        if (profile.role === "owner") await loadSubscriberSchools();
         try {
           await loadWorkspaceData();
         } catch (loadError) {
@@ -1753,6 +1774,37 @@
         } catch (error) {
           authElements.usersBody.innerHTML = '<tr><td class="empty-row" colspan="4">Could not load accounts.</td></tr>';
           showToast(error instanceof Error ? error.message : "Could not load accounts.", true);
+        }
+      }
+
+      async function loadSubscriberSchools() {
+        if (signedInRole !== "owner") return;
+        const body = document.querySelector("#subscriber-schools-body");
+        body.innerHTML = '<tr><td class="empty-row" colspan="4">Loading subscriber schools…</td></tr>';
+        try {
+          const data = await adminRequest({ action: "list-schools" });
+          if (!Array.isArray(data?.schools)) throw new Error("The subscriber-school response was invalid.");
+          if (!data.schools.length) {
+            body.innerHTML = '<tr><td class="empty-row" colspan="4">No subscriber schools found.</td></tr>';
+            return;
+          }
+          body.innerHTML = data.schools.map((school) => {
+            if (typeof school.id !== "string" || typeof school.accessEnabled !== "boolean") {
+              throw new Error("A subscriber-school record is invalid. Check the school data.");
+            }
+            const isCurrentSchool = school.id === signedInSchoolId;
+            const enabled = school.accessEnabled;
+            const actionLabel = enabled ? "Pause access" : "Resume access";
+            return `<tr>
+              <td>${escapeHtml(school.name || "Unnamed school")}</td>
+              <td>${escapeHtml(school.adminEmail || "No administrator email")}</td>
+              <td>${enabled ? "Active" : "Paused"}</td>
+              <td><button type="button" class="button ${enabled ? "danger" : "primary"}" data-school-access="${escapeHtml(school.id)}" data-enable-access="${!enabled}" ${isCurrentSchool && enabled ? "disabled title=\"You cannot pause your own platform-owner workspace.\"" : ""}>${actionLabel}</button></td>
+            </tr>`;
+          }).join("");
+        } catch (error) {
+          body.innerHTML = '<tr><td class="empty-row" colspan="4">Could not load subscriber schools.</td></tr>';
+          showToast(error instanceof Error ? error.message : "Could not load subscriber schools.", true);
         }
       }
 
@@ -2162,6 +2214,31 @@
         }
       });
 
+      document.querySelector("#subscriber-schools-body").addEventListener("click", async (event) => {
+        const button = event.target.closest("[data-school-access]");
+        if (!button) return;
+        const enabled = button.dataset.enableAccess === "true";
+        const schoolName = button.closest("tr").querySelector("td").textContent;
+        const action = enabled ? "resume access to" : "pause access to";
+        const warning = enabled
+          ? `Resume access to ${schoolName}? Its staff will be able to sign in and use their school data again.`
+          : `Pause access to ${schoolName}? Staff will be unable to use the workspace, but its records will be retained.`;
+        if (!window.confirm(warning)) return;
+        button.disabled = true;
+        try {
+          await adminRequest({
+            action: "set-school-access",
+            schoolId: button.dataset.schoolAccess,
+            enabled
+          });
+          await loadSubscriberSchools();
+          showToast(`Access ${enabled ? "resumed" : "paused"} for ${schoolName}.`);
+        } catch (error) {
+          button.disabled = false;
+          showToast(error instanceof Error ? error.message : `Could not ${action} ${schoolName}.`, true);
+        }
+      });
+
       function populateSelect(select, values, placeholder) {
         const current = select.value;
         select.replaceChildren(new Option(placeholder, ""));
@@ -2284,11 +2361,18 @@
         refreshStudentStreams();
 
         const classList = document.querySelector("#class-list");
+        const canManageSetup = signedInRole === "owner" || signedInRole === "admin";
         classList.innerHTML = state.classes.length
           ? state.classes.map((classroom) => {
             const streamCount = state.streams.filter((stream) => stream.class_id === classroom.id).length;
             const studentCount = state.students.filter((student) => student.class_id === classroom.id).length;
-            return `<li><strong>${escapeHtml(classroom.name)}</strong> · ${escapeHtml(sectionName(classroom.section_id))} · ${streamCount} ${streamCount === 1 ? "stream" : "streams"} · ${studentCount} ${studentCount === 1 ? "learner" : "learners"}</li>`;
+            const actions = canManageSetup
+              ? `<div class="settings-actions">
+                  <button type="button" class="button" data-edit-class="${escapeHtml(classroom.id)}">Edit</button>
+                  <button type="button" class="button danger" data-delete-class="${escapeHtml(classroom.id)}" ${studentCount ? "disabled title=\"Move or remove all learners before deleting this class.\"" : ""}>Delete</button>
+                </div>`
+              : "";
+            return `<li class="setting-row"><div><strong>${escapeHtml(classroom.name)}</strong> · ${escapeHtml(sectionName(classroom.section_id))}<br><span class="panel-description">${streamCount} ${streamCount === 1 ? "stream" : "streams"} · ${studentCount} ${studentCount === 1 ? "learner" : "learners"}</span></div>${actions}</li>`;
           }).join("")
           : '<li class="empty-setting">No classes yet.</li>';
 
@@ -2316,7 +2400,15 @@
 
         const subjectList = document.querySelector("#subject-list");
         subjectList.innerHTML = state.subjects.length
-          ? state.subjects.map((subject) => `<li>${escapeHtml(subject.name)} · ${escapeHtml(sectionName(subject.section_id))}</li>`).join("")
+          ? state.subjects.map((subject) => {
+            const actions = canManageSetup
+              ? `<div class="settings-actions">
+                  <button type="button" class="button" data-edit-subject="${escapeHtml(subject.id)}">Edit</button>
+                  <button type="button" class="button danger" data-delete-subject="${escapeHtml(subject.id)}">Delete</button>
+                </div>`
+              : "";
+            return `<li class="setting-row"><div><strong>${escapeHtml(subject.name)}</strong><br><span class="panel-description">${escapeHtml(sectionName(subject.section_id))}</span></div>${actions}</li>`;
+          }).join("")
           : '<li class="empty-setting">No subjects yet.</li>';
 
         const assessmentList = document.querySelector("#assessment-list");
@@ -3027,7 +3119,7 @@
             cbeLevel: cbeLevel(learner.average).code,
             subjectMarks: Object.fromEntries(subjects.map((subject) => {
               const marks = marksBySubject?.get(subject);
-              return [subject, marks ? formatPercent(marks.score, marks.maxScore) : ""];
+              return [subject, marks ? `${formatMark(marks.score)} / ${formatMark(marks.maxScore)}` : ""];
             }))
           };
         });
@@ -3047,6 +3139,10 @@
           { label: "Enrolled", value: (row) => row.enrolled },
           { label: "StudentsAssessed", value: (row) => row.studentsAssessed },
           { label: "Assessments", value: (row) => row.assessments },
+          ...subjects.map((subject) => ({
+            label: subject,
+            value: (row) => row.subjectMarks?.[subject] || ""
+          })),
           { label: "TotalMarks", value: (row) => row.totalScore },
           { label: "PossibleMarks", value: (row) => row.totalMaxScore },
           { label: "AveragePercent", value: (row) => row.average },
@@ -3054,11 +3150,7 @@
             label: band.code,
             value: (row) => row.bandCounts[band.code]
           })),
-          { label: "LearnerCBELevel", value: (row) => row.cbeLevel },
-          ...subjects.map((subject) => ({
-            label: subject,
-            value: (row) => row.subjectMarks?.[subject] || ""
-          }))
+          { label: "LearnerCBELevel", value: (row) => row.cbeLevel }
         ];
         downloadCsv(`${filename}-analysis.csv`, columns, reportCsvRows(group));
         showToast(`Downloaded the ${group.kind} analysis report.`);
@@ -3126,7 +3218,7 @@
             const level = summary ? cbeLevel(summary.average) : null;
             const subjectCells = learnerSubjects.map((subject) => {
               const marks = byLearner.get(student.id)?.get(subject);
-              return `<td>${marks ? formatPercent(marks.score, marks.maxScore) : "—"}</td>`;
+              return `<td>${marks ? `${formatMark(marks.score)} / ${formatMark(marks.maxScore)}` : "—"}</td>`;
             }).join("");
             return `<tr>
               <td>${rank}</td>
@@ -3163,17 +3255,17 @@
           <p>${escapeHtml([currentSchool?.postal_address, currentSchool?.locality, currentSchool?.ward, currentSchool?.sub_county, currentSchool?.county].filter(Boolean).join(" · "))}</p>
           <p>${escapeHtml(headingAssessment)} · ${escapeHtml(group.sectionName)} · ${escapeHtml(classLabel)} · Printed ${escapeHtml(new Date().toLocaleDateString())}</p>
           ${summaryHtml}
-          <h2>LEARNERS POSITION</h2>
-          <p>Each subject column shows the learner’s percentage of possible marks for the selected assessment(s). A dash means no examination result is recorded for that learner and subject.</p>
-          <table class="learner-subject-results">
-            ${learnerTableColumns}
-            <thead><tr><th>Position</th><th>Name</th><th>Stream</th>${learnerSubjects.map((subject) => `<th>${escapeHtml(subject)}</th>`).join("")}<th>Assessments</th><th>Total marks</th><th>Mean</th><th>CBE level</th></tr></thead>
-            <tbody>${learnerTableRows}</tbody>
-          </table>
           <h2>SUBJECTS</h2>
           <table>
             <thead><tr><th>Subject</th><th>Mean</th><th>Level</th><th>Position</th></tr></thead>
             <tbody>${subjectTableRows}</tbody>
+          </table>
+          <h2>LEARNERS POSITION</h2>
+          <p>Each subject column shows marks earned / possible for the report’s assessment selection. A dash means no examination result is recorded for that learner and subject.</p>
+          <table class="learner-subject-results">
+            ${learnerTableColumns}
+            <thead><tr><th>Position</th><th>Name</th><th>Stream</th>${learnerSubjects.map((subject) => `<th>${escapeHtml(subject)}</th>`).join("")}<th>Assessments</th><th>Total marks</th><th>Mean</th><th>CBE level</th></tr></thead>
+            <tbody>${learnerTableRows}</tbody>
           </table>
           <p>CBC grade key: ${escapeHtml(cbeBands.map((band) => `${band.code} ${band.range} (${band.points} pts)`).join(" · "))}.</p>`;
         displayPrintReport();
@@ -3579,6 +3671,120 @@
           const { error } = await supabaseClient.from("school_subjects").insert({ name, section_id: sectionId });
           if (error) throw new Error(`Could not add the subject: ${error.message}`);
         });
+      });
+
+      document.querySelector("#class-list").addEventListener("click", async (event) => {
+        const editButton = event.target.closest("[data-edit-class]");
+        const deleteButton = event.target.closest("[data-delete-class]");
+        const button = editButton || deleteButton;
+        if (!button) return;
+        const classroom = state.classes.find((item) => item.id === button.dataset.editClass || item.id === button.dataset.deleteClass);
+        if (!classroom) {
+          showToast("That class is no longer available. Refresh the school data and try again.", true);
+          return;
+        }
+        if (editButton) {
+          const name = window.prompt("Edit class name:", classroom.name);
+          if (name === null) return;
+          const updatedName = name.trim();
+          if (!updatedName) {
+            showToast("Enter a class name.", true);
+            return;
+          }
+          if (state.classes.some((item) => item.id !== classroom.id && item.name.toLocaleLowerCase() === updatedName.toLocaleLowerCase())) {
+            showToast("A class with that name already exists.", true);
+            return;
+          }
+          editButton.disabled = true;
+          try {
+            const { error } = await supabaseClient
+              .from("school_classes")
+              .update({ name: updatedName })
+              .eq("id", classroom.id)
+              .select("id")
+              .single();
+            if (error) throw new Error(`Could not update the class: ${error.message}`);
+            await loadWorkspaceData();
+            showToast("Class updated.");
+          } catch (error) {
+            editButton.disabled = false;
+            showToast(error instanceof Error ? error.message : "Could not update the class.", true);
+          }
+          return;
+        }
+        const learners = state.students.filter((student) => student.class_id === classroom.id).length;
+        if (learners) {
+          showToast("Move or remove all learners before deleting this class.", true);
+          return;
+        }
+        if (!window.confirm(`Delete ${classroom.name}? This class has no learners; its ${state.streams.filter((stream) => stream.class_id === classroom.id).length} stream(s) will also be removed.`)) return;
+        deleteButton.disabled = true;
+        try {
+          const { error } = await supabaseClient.rpc("delete_school_class_if_empty", { target_class_id: classroom.id });
+          if (error) throw new Error(`Could not delete the class: ${error.message}`);
+          await loadWorkspaceData();
+          showToast("Class deleted.");
+        } catch (error) {
+          deleteButton.disabled = false;
+          showToast(error instanceof Error ? error.message : "Could not delete the class.", true);
+        }
+      });
+
+      document.querySelector("#subject-list").addEventListener("click", async (event) => {
+        const editButton = event.target.closest("[data-edit-subject]");
+        const deleteButton = event.target.closest("[data-delete-subject]");
+        const button = editButton || deleteButton;
+        if (!button) return;
+        const subjectId = button.dataset.editSubject || button.dataset.deleteSubject;
+        const subject = state.subjects.find((item) => item.id === subjectId);
+        if (!subject) {
+          showToast("That subject is no longer available. Refresh the school data and try again.", true);
+          return;
+        }
+        if (editButton) {
+          const name = window.prompt("Edit subject name:", subject.name);
+          if (name === null) return;
+          const updatedName = name.trim();
+          if (!updatedName || updatedName.length > 100) {
+            showToast("Enter a subject name between 1 and 100 characters.", true);
+            return;
+          }
+          if (state.subjects.some((item) => item.id !== subject.id && item.section_id === subject.section_id
+            && item.name.toLocaleLowerCase() === updatedName.toLocaleLowerCase())) {
+            showToast("That subject already exists in this school section.", true);
+            return;
+          }
+          editButton.disabled = true;
+          try {
+            const { error } = await supabaseClient.rpc("rename_school_subject", {
+              target_subject_id: subject.id,
+              new_name: updatedName
+            });
+            if (error) throw new Error(`Could not update the subject: ${error.message}`);
+            await loadWorkspaceData();
+            showToast("Subject updated. Existing result labels were updated too.");
+          } catch (error) {
+            editButton.disabled = false;
+            showToast(error instanceof Error ? error.message : "Could not update the subject.", true);
+          }
+          return;
+        }
+        if (!window.confirm(`Delete ${subject.name} from the subject list? Existing results will be retained in reports.`)) return;
+        deleteButton.disabled = true;
+        try {
+          const { error } = await supabaseClient
+            .from("school_subjects")
+            .delete()
+            .eq("id", subject.id)
+            .select("id")
+            .single();
+          if (error) throw new Error(`Could not delete the subject: ${error.message}`);
+          await loadWorkspaceData();
+          showToast("Subject removed from the settings list. Existing results were retained.");
+        } catch (error) {
+          deleteButton.disabled = false;
+          showToast(error instanceof Error ? error.message : "Could not delete the subject.", true);
+        }
       });
 
       document.querySelector("#assessment-form").addEventListener("submit", (event) => {

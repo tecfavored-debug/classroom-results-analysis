@@ -16,6 +16,7 @@ supabase/migrations/*
 !supabase/migrations/20261119124000_add_school_sections.sql
 !supabase/migrations/20261119170000_add_school_tenants_and_setup_tokens.sql
 !supabase/migrations/20261121150000_add_school_location_and_rubric.sql
+!supabase/migrations/20261208095000_manage_classes_subjects_and_school_access.sql
 !supabase/functions/
 !supabase/functions/admin-users/
 !supabase/functions/admin-users/index.ts

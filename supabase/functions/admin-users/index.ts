@@ -8,6 +8,8 @@ type RequestBody = {
   userId?: unknown;
   token?: unknown;
   schoolName?: unknown;
+  schoolId?: unknown;
+  enabled?: unknown;
 };
 type Profile = {
   role: Role;
@@ -66,6 +68,71 @@ export default {
     }
 
     const profile: Profile = callerProfile;
+    const activeSchoolAdmin = async (candidate: Profile): Promise<boolean | null> => {
+      if (!isSchoolAdmin(candidate) || typeof candidate.school_id !== "string") return false;
+      const { data, error } = await ctx.supabaseAdmin
+        .from("schools")
+        .select("access_enabled")
+        .eq("id", candidate.school_id)
+        .maybeSingle();
+      if (error) return null;
+      return data?.access_enabled === true;
+    };
+
+    if (input.action === "list-schools") {
+      if (profile.role !== "owner") return respond({ error: "Only the platform owner can manage subscriber schools." }, 403);
+      const [schoolResult, adminResult] = await Promise.all([
+        ctx.supabaseAdmin
+          .from("schools")
+          .select("id, name, access_enabled, created_at")
+          .order("name", { ascending: true }),
+        ctx.supabaseAdmin
+          .from("profiles")
+          .select("school_id, email, role")
+          .in("role", ["owner", "admin"])
+          .not("school_id", "is", null)
+          .order("created_at", { ascending: true })
+      ]);
+      if (schoolResult.error || adminResult.error) {
+        return respond({ error: "Could not retrieve subscriber schools." }, 502);
+      }
+      const adminEmails = new Map<string, string>();
+      for (const admin of adminResult.data ?? []) {
+        if (typeof admin.school_id === "string" && typeof admin.email === "string" && !adminEmails.has(admin.school_id)) {
+          adminEmails.set(admin.school_id, admin.email);
+        }
+      }
+      return respond({
+        schools: (schoolResult.data ?? []).map((school) => ({
+          id: school.id,
+          name: school.name,
+          accessEnabled: school.access_enabled,
+          createdAt: school.created_at,
+          adminEmail: adminEmails.get(school.id) ?? null
+        }))
+      });
+    }
+
+    if (input.action === "set-school-access") {
+      if (profile.role !== "owner") return respond({ error: "Only the platform owner can manage subscriber schools." }, 403);
+      const schoolId = typeof input.schoolId === "string" ? input.schoolId : "";
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(schoolId)
+        || typeof input.enabled !== "boolean") {
+        return respond({ error: "Choose a valid school and access status." }, 400);
+      }
+      if (!input.enabled && schoolId === profile.school_id) {
+        return respond({ error: "You cannot pause the platform-owner workspace you are currently using." }, 400);
+      }
+      const { data: school, error } = await ctx.supabaseAdmin
+        .from("schools")
+        .update({ access_enabled: input.enabled })
+        .eq("id", schoolId)
+        .select("id, access_enabled")
+        .maybeSingle();
+      if (error) return respond({ error: "Could not update subscriber access." }, 502);
+      if (!school) return respond({ error: "That subscriber school was not found." }, 404);
+      return respond({ schoolId: school.id, accessEnabled: school.access_enabled });
+    }
 
     if (input.action === "create-school-token") {
       if (profile.role !== "owner") return respond({ error: "Only the platform owner can create school setup tokens." }, 403);
@@ -103,7 +170,9 @@ export default {
     }
 
     if (input.action === "list") {
-      if (!isSchoolAdmin(profile)) return respond({ error: "Only school administrators can manage accounts." }, 403);
+      const activeAdmin = await activeSchoolAdmin(profile, ctx.supabaseAdmin);
+      if (activeAdmin === null) return respond({ error: "Could not verify school access." }, 502);
+      if (!activeAdmin) return respond({ error: "Only administrators of an active school can manage accounts." }, 403);
       const { data: users, error } = await ctx.supabaseAdmin
         .from("profiles")
         .select("id, email, role, created_at")
@@ -118,7 +187,9 @@ export default {
     }
 
     if (input.action === "invite") {
-      if (!isSchoolAdmin(profile)) return respond({ error: "Only school administrators can manage accounts." }, 403);
+      const activeAdmin = await activeSchoolAdmin(profile, ctx.supabaseAdmin);
+      if (activeAdmin === null) return respond({ error: "Could not verify school access." }, 502);
+      if (!activeAdmin) return respond({ error: "Only administrators of an active school can manage accounts." }, 403);
       const email = typeof input.email === "string" ? input.email.trim().toLowerCase() : "";
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return respond({ error: "Enter a valid email address." }, 400);
       if (input.role !== "admin" && input.role !== "teacher") return respond({ error: "Choose a valid account role." }, 400);
@@ -158,7 +229,9 @@ export default {
     }
 
     if (input.action === "set-role") {
-      if (!isSchoolAdmin(profile)) return respond({ error: "Only school administrators can manage accounts." }, 403);
+      const activeAdmin = await activeSchoolAdmin(profile, ctx.supabaseAdmin);
+      if (activeAdmin === null) return respond({ error: "Could not verify school access." }, 502);
+      if (!activeAdmin) return respond({ error: "Only administrators of an active school can manage accounts." }, 403);
       const userId = typeof input.userId === "string" ? input.userId : "";
       if (!userId || (input.role !== "admin" && input.role !== "teacher")) {
         return respond({ error: "Choose a valid account and role." }, 400);
